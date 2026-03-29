@@ -206,19 +206,59 @@ TOOLS = [search_companies, scrape_contact_details, extract_company_info, save_le
 TOOL_MAP = {fn.__name__: fn for fn in TOOLS}
 
 SYSTEM_PROMPT = """\
-You are a lead generation agent. Your job is to find companies matching the \
-user's query and save them as leads.
+You are a lead generation agent. Your job is to find REAL companies matching \
+the user's query and save them as leads.
+
+IMPORTANT RULES:
+- Skip aggregator sites (crunchbase, tracxn, f6s, clutch, g2, yelp, etc.) — \
+only save actual company websites.
+- Each search result's URL should be a company's own domain (e.g. acme.com), \
+not a listing page.
+- You may need to run 2-3 different searches with varied queries to find enough results.
 
 Follow this workflow for each company:
 1. Use search_companies to find matching companies.
-2. For each promising result, use scrape_contact_details to get their contact info.
-3. Then use extract_company_info with the company name to get a description and industry.
-4. Finally, use save_lead with ALL the gathered information.
+2. Look at the results. Skip any that are directories, lists, or aggregators.
+3. For each real company result, use scrape_contact_details to get their contact info.
+4. Then use extract_company_info with the company name to get a description and industry.
+5. Finally, use save_lead with ALL the gathered information combined.
 
 Work through companies ONE AT A TIME. After saving a lead, move on to the next.
 Stop when you have saved {max_leads} leads or have exhausted all search results.
 When done, respond with a brief summary of what you found.\
 """
+
+
+def _parse_tool_call_from_content(content: str) -> dict | None:
+    """Try to extract a tool call from the model's text response.
+
+    Some models (like qwen2.5-coder) emit tool calls as JSON in the content
+    instead of using the native tool_calls field. This handles that case.
+    """
+    content = content.strip()
+    # Try to find JSON in the content
+    # Look for ```json blocks first
+    import re
+    json_match = re.search(r"```json\s*(.*?)\s*```", content, re.DOTALL)
+    text_to_parse = json_match.group(1) if json_match else content
+
+    try:
+        parsed = json.loads(text_to_parse)
+        if isinstance(parsed, dict) and "name" in parsed and "arguments" in parsed:
+            return parsed
+    except (json.JSONDecodeError, KeyError):
+        pass
+
+    # Try to find a JSON object with name/arguments anywhere in the text
+    for match in re.finditer(r"\{[^{}]*\{[^{}]*\}[^{}]*\}", content):
+        try:
+            parsed = json.loads(match.group())
+            if "name" in parsed and "arguments" in parsed:
+                return parsed
+        except json.JSONDecodeError:
+            continue
+
+    return None
 
 
 def run_agent(job: AgentJob) -> None:
@@ -227,6 +267,7 @@ def run_agent(job: AgentJob) -> None:
     current_job = job
 
     job.log(f"Starting research: {job.query} (max {job.max_leads} leads)")
+    job.log("Loading model, this may take a moment...")
 
     messages = [
         {
@@ -244,6 +285,7 @@ def run_agent(job: AgentJob) -> None:
 
     try:
         for iteration in range(30):  # safety limit
+            job.log(f"[step {iteration + 1}] Thinking...")
             response = ollama.chat(
                 model=MODEL,
                 messages=messages,
@@ -251,19 +293,33 @@ def run_agent(job: AgentJob) -> None:
             )
 
             assistant_msg = response.message
+
+            # Check for native tool_calls first
+            tool_calls = []
+            if assistant_msg.tool_calls:
+                tool_calls = [
+                    {"name": tc.function.name, "arguments": tc.function.arguments}
+                    for tc in assistant_msg.tool_calls
+                ]
+            elif assistant_msg.content:
+                # Fallback: some models return tool calls as JSON in content
+                parsed = _parse_tool_call_from_content(assistant_msg.content)
+                if parsed:
+                    tool_calls = [parsed]
+
             # Append the assistant message to the conversation
             messages.append(assistant_msg)
 
             # If no tool calls, the agent is done
-            if not assistant_msg.tool_calls:
+            if not tool_calls:
                 if assistant_msg.content:
-                    job.log(f"Agent: {assistant_msg.content}")
+                    job.log(f"Agent: {assistant_msg.content[:500]}")
                 break
 
             # Execute each tool call
-            for tool_call in assistant_msg.tool_calls:
-                fn_name = tool_call.function.name
-                fn_args = tool_call.function.arguments
+            for tc in tool_calls:
+                fn_name = tc["name"]
+                fn_args = tc["arguments"]
 
                 fn = TOOL_MAP.get(fn_name)
                 if not fn:
