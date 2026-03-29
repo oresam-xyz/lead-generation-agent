@@ -197,6 +197,7 @@ def scrape_contact_details(url: str) -> str:
     """
     if current_job:
         current_job.log(f"Scraping contacts: {url}")
+        current_job._last_scraped_url = url
     result = scraper.scrape_contact_info(url)
     # Don't send raw_text back to the agent — it's too long and noisy.
     # We keep it for extract_company_info.
@@ -265,6 +266,87 @@ def extract_company_info(company_name: str) -> str:
         return json.dumps({"description": "", "industry": "", "address": ""})
 
 
+def search_contact_details(company_name: str) -> str:
+    """Search the web for a company's contact details like LinkedIn, phone,
+    email, and address. Use this AFTER save_lead to enrich the lead with
+    contact info that wasn't found on the company's own website.
+
+    Args:
+        company_name: The name of the company to search contact details for.
+
+    Returns:
+        JSON with linkedin_url, email, phone, and address fields.
+    """
+    if current_job:
+        current_job.log(f"Searching contacts for: {company_name}")
+
+    # Run a targeted search for contact details
+    query = f"{company_name} contact email phone linkedin"
+    results = scraper.search_duckduckgo(query, max_results=5)
+
+    # Collect snippets + scrape top 2 results for more detail
+    combined_text = ""
+    for r in results:
+        combined_text += f"{r.get('title', '')} — {r.get('snippet', '')}\n"
+
+    for r in results[:2]:
+        url = r.get("url", "")
+        if not url:
+            continue
+        text, html = scraper._fetch_page(url)
+        if text and len(text.strip()) > 100:
+            combined_text += text[:2000] + "\n"
+            # Also check raw HTML for LinkedIn URLs
+            linkedin_match = scraper.LINKEDIN_RE.search(html) if html else None
+            if linkedin_match:
+                combined_text += f"LinkedIn found: {linkedin_match.group()}\n"
+        time.sleep(0.5)
+
+    if not combined_text.strip():
+        return json.dumps({"linkedin_url": "", "email": "", "phone": "", "address": ""})
+
+    try:
+        response = ollama.chat(
+            model=MODEL,
+            messages=[
+                {
+                    "role": "user",
+                    "content": (
+                        f"Extract contact details for '{company_name}' from the following "
+                        f"search results and web pages.\n\n"
+                        f"Return a JSON object with these keys:\n"
+                        f'- "linkedin_url": LinkedIn company page URL (full URL starting with https://linkedin.com/company/...)\n'
+                        f'- "email": contact email address\n'
+                        f'- "phone": phone number\n'
+                        f'- "address": physical address\n\n'
+                        f"Use empty string for any field not found. "
+                        f"Only include information that is clearly about {company_name}.\n\n"
+                        f"Content:\n{combined_text[:5000]}"
+                    ),
+                }
+            ],
+            format="json",
+        )
+        parsed = json.loads(response.message.content)
+        result = {
+            "linkedin_url": parsed.get("linkedin_url", ""),
+            "email": parsed.get("email", ""),
+            "phone": parsed.get("phone", ""),
+            "address": parsed.get("address", ""),
+        }
+        # Log what we found
+        found = [f"{k}={v}" for k, v in result.items() if v]
+        if current_job:
+            if found:
+                current_job.log(f"Found contacts: {', '.join(found)}")
+            else:
+                current_job.log(f"No additional contacts found for {company_name}")
+        return json.dumps(result)
+    except Exception as e:
+        print(f"[agent] Contact search failed: {e}")
+        return json.dumps({"linkedin_url": "", "email": "", "phone": "", "address": ""})
+
+
 def save_lead(
     company_name: str = "",
     website: str = "",
@@ -293,6 +375,10 @@ def save_lead(
     Returns:
         A message indicating whether the lead was saved or skipped as duplicate.
     """
+    # Fall back to the URL from scrape_contact_details if the model forgot it
+    if not website and current_job:
+        website = getattr(current_job, "_last_scraped_url", "") or ""
+
     lead_data = {
         "company_name": company_name,
         "website": website,
@@ -321,34 +407,23 @@ def save_lead(
 
 
 # --------------------------------------------------------------------------- #
-# Agent loop
+# Agent loop — deterministic discovery, LLM-powered enrichment
 # --------------------------------------------------------------------------- #
 
-TOOLS = [search_companies, identify_leads, scrape_contact_details, extract_company_info, save_lead]
+# Tools the LLM can call during the per-company enrichment phase
+ENRICH_TOOLS = [scrape_contact_details, extract_company_info, search_contact_details, save_lead]
 
-TOOL_MAP = {fn.__name__: fn for fn in TOOLS}
+ENRICH_TOOL_MAP = {fn.__name__: fn for fn in ENRICH_TOOLS}
 
-SYSTEM_PROMPT = """\
-You are a lead generation agent. Your job is to find REAL companies matching \
-the user's query and save them as leads.
+ENRICH_PROMPT = """\
+You are a lead enrichment agent. You have been given a company name and its \
+website URL. Your job is to gather all available information and save it as a lead.
 
-Follow this EXACT workflow:
-
-STEP 1: Use search_companies to find pages listing matching companies.
-STEP 2: Use identify_leads with the search results JSON. It scrapes those \
-pages and returns a list of company NAMES (strings).
-STEP 3: For each company name from identify_leads, do these steps:
-   a. Use search_companies with the company name to find their actual website.
-   b. Pick the result that looks like the company's own website (not a directory).
-   c. Use scrape_contact_details with that URL.
-   d. Use extract_company_info with the company name.
-   e. Use save_lead with ALL gathered information combined.
-STEP 4: Stop when you have saved {max_leads} leads or processed all names.
-
-IMPORTANT: Always call identify_leads after the initial search_companies. \
-Pass the exact JSON string that search_companies returned.
-
-When done, respond with a brief summary.\
+Do these steps in order:
+1. Use scrape_contact_details with the website URL.
+2. Use extract_company_info with the company name.
+3. Use search_contact_details with the company name to find LinkedIn, phone, etc.
+4. Use save_lead with ALL gathered information. Make sure to include the website URL.\
 """
 
 
@@ -358,10 +433,8 @@ def _parse_tool_call_from_content(content: str) -> dict | None:
     Some models (like qwen2.5-coder) emit tool calls as JSON in the content
     instead of using the native tool_calls field. This handles that case.
     """
-    content = content.strip()
-    # Try to find JSON in the content
-    # Look for ```json blocks first
     import re
+    content = content.strip()
     json_match = re.search(r"```json\s*(.*?)\s*```", content, re.DOTALL)
     text_to_parse = json_match.group(1) if json_match else content
 
@@ -372,7 +445,6 @@ def _parse_tool_call_from_content(content: str) -> dict | None:
     except (json.JSONDecodeError, KeyError):
         pass
 
-    # Try to find a JSON object with name/arguments anywhere in the text
     for match in re.finditer(r"\{[^{}]*\{[^{}]*\}[^{}]*\}", content):
         try:
             parsed = json.loads(match.group())
@@ -384,96 +456,176 @@ def _parse_tool_call_from_content(content: str) -> dict | None:
     return None
 
 
+def _discover_companies(job: AgentJob) -> list[dict]:
+    """Phase 1: Deterministic discovery — search, scrape listicles, extract names,
+    then search for each company's website. Returns list of {name, url} dicts."""
+
+    job.log("Phase 1: Discovering companies...")
+
+    # Step 1: Search for listicles
+    search_results = json.loads(search_companies(job.query))
+    if not search_results:
+        job.log("No search results found.")
+        return []
+
+    # Step 2: Extract company names from listicle pages
+    names_json = identify_leads(json.dumps(search_results))
+    names = json.loads(names_json)
+    if not names:
+        # Try a second search with different terms
+        job.log("Retrying with different search terms...")
+        search_results = json.loads(search_companies(f"{job.query} companies list"))
+        if search_results:
+            names_json = identify_leads(json.dumps(search_results))
+            names = json.loads(names_json)
+
+    if not names:
+        job.log("Could not find any company names.")
+        return []
+
+    # Limit to what we need
+    names = names[:job.max_leads + 5]  # grab extras in case some fail
+
+    # Step 3: Find each company's actual website (skip duplicates early)
+    companies = []
+    for name in names:
+        if job.cancelled:
+            break
+
+        # Skip if this company is already in the database
+        if database.lead_exists(company_name=name):
+            job.log(f"Skipping {name} (already in database)")
+            continue
+
+        job.log(f"Finding website for: {name}")
+        results = json.loads(search_companies(f"{name} official website"))
+        if not results:
+            continue
+        # Pick the first result that looks like a company website
+        url = None
+        skip_domains = {"linkedin.com", "facebook.com", "twitter.com", "crunchbase.com",
+                        "tracxn.com", "f6s.com", "glassdoor.com", "indeed.com",
+                        "yelp.com", "wikipedia.org", "youtube.com"}
+        for r in results:
+            from urllib.parse import urlparse
+            domain = urlparse(r["url"]).netloc.lower().replace("www.", "")
+            if not any(sd in domain for sd in skip_domains):
+                url = r["url"]
+                break
+
+        if url:
+            # Also check by URL
+            if database.lead_exists(website=url):
+                job.log(f"Skipping {name} (website already in database)")
+                continue
+            companies.append({"name": name, "url": url})
+            job.log(f"  Found: {url}")
+        else:
+            job.log(f"  No website found for {name}")
+        time.sleep(0.5)
+
+    return companies
+
+
+def _enrich_company(job: AgentJob, company: dict) -> None:
+    """Phase 2: Use the LLM to enrich a single company — scrape, extract, save."""
+
+    name = company["name"]
+    url = company["url"]
+    job.log(f"Enriching: {name} ({url})")
+
+    messages = [
+        {"role": "system", "content": ENRICH_PROMPT},
+        {"role": "user", "content": (
+            f"Company: {name}\nWebsite: {url}\n\n"
+            f"Gather all info and save this lead."
+        )},
+    ]
+
+    for iteration in range(15):  # safety limit per company
+        if job.cancelled:
+            return
+
+        response = ollama.chat(
+            model=MODEL,
+            messages=messages,
+            tools=ENRICH_TOOLS,
+        )
+
+        assistant_msg = response.message
+
+        # Parse tool calls (native or from content)
+        tool_calls = []
+        if assistant_msg.tool_calls:
+            tool_calls = [
+                {"name": tc.function.name, "arguments": tc.function.arguments}
+                for tc in assistant_msg.tool_calls
+            ]
+        elif assistant_msg.content:
+            parsed = _parse_tool_call_from_content(assistant_msg.content)
+            if parsed:
+                tool_calls = [parsed]
+
+        messages.append(assistant_msg)
+
+        if not tool_calls:
+            break
+
+        for tc in tool_calls:
+            if job.cancelled:
+                return
+            fn = ENRICH_TOOL_MAP.get(tc["name"])
+            if not fn:
+                result = f"Error: unknown tool '{tc['name']}'"
+                job.log(result)
+            else:
+                try:
+                    result = fn(**tc["arguments"])
+                except Exception as e:
+                    result = f"Error calling {tc['name']}: {e}"
+                    job.log(result)
+            messages.append({"role": "tool", "content": result})
+
+        time.sleep(1)
+
+
 def run_agent(job: AgentJob) -> None:
-    """Run the lead generation agent. Called in a background thread."""
+    """Run the lead generation agent. Called in a background thread.
+
+    Two-phase approach:
+    - Phase 1 (deterministic): search → scrape listicles → extract names → find websites
+    - Phase 2 (LLM-driven): for each company, use tools to scrape/extract/save
+    """
     global current_job
     current_job = job
 
     job.log(f"Starting research: {job.query} (max {job.max_leads} leads)")
-    job.log("Loading model, this may take a moment...")
-
-    messages = [
-        {
-            "role": "system",
-            "content": SYSTEM_PROMPT.format(max_leads=job.max_leads),
-        },
-        {
-            "role": "user",
-            "content": (
-                f"Find leads for: {job.query}\n"
-                f"Save up to {job.max_leads} leads."
-            ),
-        },
-    ]
 
     try:
-        for iteration in range(30):  # safety limit
-            if job.cancelled:
+        # Phase 1: Discover companies (deterministic Python code)
+        companies = _discover_companies(job)
+        if not companies:
+            job.complete("No companies found. Try a different search query.")
+            return
+
+        if job.cancelled:
+            return
+
+        # Phase 2: Enrich each company (LLM-driven)
+        job.log(f"\nPhase 2: Enriching {min(len(companies), job.max_leads)} companies...")
+        saved = 0
+        for company in companies:
+            if job.cancelled or saved >= job.max_leads:
                 break
-
-            job.log(f"[step {iteration + 1}] Thinking...")
-            response = ollama.chat(
-                model=MODEL,
-                messages=messages,
-                tools=TOOLS,
-            )
-
-            assistant_msg = response.message
-
-            # Check for native tool_calls first
-            tool_calls = []
-            if assistant_msg.tool_calls:
-                tool_calls = [
-                    {"name": tc.function.name, "arguments": tc.function.arguments}
-                    for tc in assistant_msg.tool_calls
-                ]
-            elif assistant_msg.content:
-                # Fallback: some models return tool calls as JSON in content
-                parsed = _parse_tool_call_from_content(assistant_msg.content)
-                if parsed:
-                    tool_calls = [parsed]
-
-            # Append the assistant message to the conversation
-            messages.append(assistant_msg)
-
-            # If no tool calls, the agent is done
-            if not tool_calls:
-                if assistant_msg.content:
-                    job.log(f"Agent: {assistant_msg.content[:500]}")
-                break
-
-            # Execute each tool call
-            for tc in tool_calls:
-                if job.cancelled:
-                    break
-
-                fn_name = tc["name"]
-                fn_args = tc["arguments"]
-
-                fn = TOOL_MAP.get(fn_name)
-                if not fn:
-                    result = f"Error: unknown tool '{fn_name}'"
-                    job.log(result)
-                else:
-                    try:
-                        result = fn(**fn_args)
-                    except Exception as e:
-                        result = f"Error calling {fn_name}: {e}"
-                        job.log(result)
-
-                messages.append({
-                    "role": "tool",
-                    "content": result,
-                })
-
-            # Rate limiting between iterations
-            time.sleep(1)
+            _enrich_company(job, company)
+            saved += 1
 
         if not job.cancelled:
-            job.complete("Research complete. Check your leads list.")
+            job.complete(f"Research complete. Processed {saved} companies.")
 
     except Exception as e:
         traceback.print_exc()
         job.error(f"Agent error: {e}")
-    finally:
-        current_job = None
+    # Note: do NOT set current_job = None here. The SSE generator needs to
+    # read the final "done"/"error" message from the queue first. The job's
+    # status field ("done"/"error") lets start_research know it can start a new one.

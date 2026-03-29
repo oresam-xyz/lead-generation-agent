@@ -45,6 +45,28 @@ def init_db() -> None:
         conn.close()
 
 
+def lead_exists(company_name: str = "", website: str = "") -> bool:
+    """Check if a lead already exists by company name or website URL."""
+    conn = _connect()
+    try:
+        if website:
+            row = conn.execute(
+                "SELECT id FROM leads WHERE website = ?", (website.strip(),)
+            ).fetchone()
+            if row:
+                return True
+        if company_name:
+            row = conn.execute(
+                "SELECT id FROM leads WHERE LOWER(company_name) = LOWER(?)",
+                (company_name.strip(),),
+            ).fetchone()
+            if row:
+                return True
+        return False
+    finally:
+        conn.close()
+
+
 def insert_lead(data: dict) -> int | None:
     """Insert a new lead. Returns the new ID, or None if duplicate (by website URL).
 
@@ -52,10 +74,20 @@ def insert_lead(data: dict) -> int | None:
     """
     conn = _connect()
     try:
+        # DUPLICATE CHECK — by website URL or company name
         website = data.get("website", "").strip()
         if website:
             row = conn.execute(
                 "SELECT id FROM leads WHERE website = ?", (website,)
+            ).fetchone()
+            if row:
+                return None  # duplicate
+
+        company_name = data.get("company_name", "").strip()
+        if company_name:
+            row = conn.execute(
+                "SELECT id FROM leads WHERE LOWER(company_name) = LOWER(?)",
+                (company_name,),
             ).fetchone()
             if row:
                 return None  # duplicate

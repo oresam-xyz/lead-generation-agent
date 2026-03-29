@@ -66,7 +66,7 @@ class NoteCreate(BaseModel):
 @app.post("/api/research")
 async def start_research(req: ResearchRequest):
     """Start a new agent research run. Returns 409 if one is already running."""
-    if agent.current_job and agent.current_job.status == "running":
+    if agent.current_job and agent.current_job.status in ("running",):
         raise HTTPException(409, "Research already in progress")
 
     job = agent.AgentJob(
@@ -74,6 +74,8 @@ async def start_research(req: ResearchRequest):
         query=req.query,
         max_leads=req.max_leads,
     )
+    # Set current_job before launching the thread so cancel works immediately
+    agent.current_job = job
 
     # Launch the synchronous agent in a thread via the default executor
     loop = asyncio.get_event_loop()
