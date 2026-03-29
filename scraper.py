@@ -87,12 +87,13 @@ JS_REQUIRED_PATTERNS = re.compile(
 def _looks_js_blocked(text: str) -> bool:
     """Check if the scraped text suggests the page needs JS to render."""
     stripped = text.strip()
-    # Very little text + JS keywords = likely a JS shell
-    if len(stripped) < 150 and JS_REQUIRED_PATTERNS.search(stripped):
+    # Very little useful content = likely a JS-rendered shell page
+    # Real pages almost always have >200 chars of body text
+    if len(stripped) < 200:
         return True
-    # Explicit JS-required messages in any length of text
-    if len(stripped) < 50:
-        return True  # almost certainly a shell page
+    # JS-required messages in longer text
+    if len(stripped) < 500 and JS_REQUIRED_PATTERNS.search(stripped):
+        return True
     return False
 
 
@@ -122,20 +123,21 @@ def _fetch_page_static(url: str, timeout: int = 10) -> tuple[str, str]:
         return "", ""
 
 
-def _fetch_page_playwright(url: str, timeout: int = 15000) -> tuple[str, str]:
+def _fetch_page_playwright(url: str, timeout: int = 20000) -> tuple[str, str]:
     """Fetch a page with Playwright (headless Chromium). Handles JS-rendered sites."""
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
             page = browser.new_page()
-            page.goto(url, timeout=timeout, wait_until="domcontentloaded")
-            # Give JS a moment to render
-            page.wait_for_timeout(2000)
+            page.goto(url, timeout=timeout, wait_until="networkidle")
+            # Give lazy-loaded JS content time to render
+            page.wait_for_timeout(3000)
+            # Use Playwright's inner_text for rendered content instead of
+            # BeautifulSoup on raw HTML (which misses JS-rendered content)
+            text = page.inner_text("body")
             html = page.content()[:100_000]
-            soup = BeautifulSoup(html, "html.parser")
-            text = soup.get_text(separator="\n", strip=True)
             browser.close()
-            return text, html
+            return text[:50_000], html
     except Exception as e:
         print(f"[scraper] Playwright failed for {url}: {e}")
         return "", ""

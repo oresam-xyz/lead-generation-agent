@@ -288,9 +288,12 @@
                     <label for="max-leads">Max Leads</label>
                     <input type="number" id="max-leads" value="5" min="1" max="20">
                 </div>
-                <div>
+                <div style="display:flex; gap:8px;">
                     <button class="btn-primary" id="btn-research" onclick="startResearch()">
                         Run Agent
+                    </button>
+                    <button class="btn-danger" id="btn-cancel" onclick="cancelResearch()" style="display:none;">
+                        Cancel
                     </button>
                 </div>
             </div>
@@ -426,8 +429,10 @@
         if (!query) return;
 
         const btn = document.getElementById('btn-research');
+        const cancelBtn = document.getElementById('btn-cancel');
         btn.disabled = true;
         btn.textContent = 'Running...';
+        cancelBtn.style.display = 'inline-block';
 
         const logArea = document.getElementById('log-area');
         logArea.textContent = '';
@@ -440,8 +445,7 @@
         .then(r => {
             if (r.status === 409) {
                 appendLog('Research already in progress. Please wait.', 'log-error');
-                btn.disabled = false;
-                btn.textContent = 'Run Agent';
+                finishResearch();
                 return;
             }
             if (!r.ok) throw new Error('Failed to start research');
@@ -449,9 +453,17 @@
         })
         .catch(err => {
             appendLog('Error: ' + err.message, 'log-error');
-            btn.disabled = false;
-            btn.textContent = 'Run Agent';
+            finishResearch();
         });
+    }
+
+    function cancelResearch() {
+        fetch('/api/research/cancel', {method: 'POST'})
+            .then(r => {
+                if (!r.ok) throw new Error('Nothing to cancel');
+                appendLog('Cancelling...', 'log-error');
+            })
+            .catch(err => appendLog(err.message, 'log-error'));
     }
 
     function connectSSE() {
@@ -489,6 +501,7 @@
         const btn = document.getElementById('btn-research');
         btn.disabled = false;
         btn.textContent = 'Run Agent';
+        document.getElementById('btn-cancel').style.display = 'none';
     }
 
     function appendLog(text, className) {

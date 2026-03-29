@@ -82,6 +82,16 @@ async def start_research(req: ResearchRequest):
     return {"job_id": job.job_id, "status": "started"}
 
 
+@app.post("/api/research/cancel")
+async def cancel_research():
+    """Cancel the current research run."""
+    job = agent.current_job
+    if not job or job.status != "running":
+        raise HTTPException(404, "No active research to cancel")
+    job.cancel()
+    return {"ok": True}
+
+
 @app.get("/api/progress")
 async def progress_stream():
     """SSE endpoint that streams agent progress messages."""

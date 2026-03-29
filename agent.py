@@ -28,7 +28,8 @@ class AgentJob:
         self.query = query
         self.max_leads = max_leads
         self.progress: queue.Queue[dict] = queue.Queue()
-        self.status = "running"  # running | done | error
+        self.status = "running"  # running | done | error | cancelled
+        self.cancelled = False
 
     def log(self, message: str):
         self.progress.put({"type": "log", "message": message})
@@ -40,6 +41,11 @@ class AgentJob:
     def error(self, message: str):
         self.status = "error"
         self.progress.put({"type": "error", "message": message})
+
+    def cancel(self):
+        self.cancelled = True
+        self.status = "cancelled"
+        self.progress.put({"type": "done", "message": "Research cancelled."})
 
 
 # --------------------------------------------------------------------------- #
@@ -64,24 +70,25 @@ def search_companies(query: str) -> str:
 
 
 def identify_leads(search_results_json: str) -> str:
-    """Scrape the top search results (which are often listicles/directories) and
-    extract the actual company names and website URLs listed on those pages.
+    """Scrape the top search results (listicles, directories, articles) and extract
+    company names mentioned on them. Returns names only — the agent should then
+    search for each company individually to find their website.
 
-    Call this AFTER search_companies. It reads up to 3 of the search result pages
-    and uses an LLM call to pull out real companies mentioned on them.
+    Call this AFTER search_companies.
 
     Args:
         search_results_json: The JSON string returned by search_companies.
 
     Returns:
-        JSON list of companies found, each with company_name and url.
-        If none found, returns an empty list — try a different search query.
+        JSON list of company names found. The agent should then use
+        search_companies for each name to find the company's actual website,
+        followed by scrape_contact_details on that website.
 
     # OLLAMA EVALUATION CALL — scrapes listicle pages then uses a focused LLM call
-    # to extract company names and URLs from the page content.
+    # to extract company names from the page content.
     """
     if current_job:
-        current_job.log("Scanning search result pages for company listings...")
+        current_job.log("Scanning search result pages for company names...")
 
     try:
         results = json.loads(search_results_json)
@@ -93,23 +100,29 @@ def identify_leads(search_results_json: str) -> str:
             current_job.log("No search results to scan.")
         return json.dumps([])
 
-    # Scrape the top 3 result pages to find companies listed on them
+    # Scrape the top 3 result pages — skip bot-blocked pages
     combined_text = ""
-    for r in results[:3]:
+    for r in results[:5]:
         url = r.get("url", "")
         if not url:
             continue
         if current_job:
             current_job.log(f"Scanning: {url}")
-        text, html = scraper._fetch_page(url)
-        if text:
-            combined_text += f"\n--- Page: {r.get('title', '')} ({url}) ---\n"
-            combined_text += text[:3000] + "\n"
+        text, _html = scraper._fetch_page(url)
+        # Skip pages that are clearly bot-blocked or empty
+        if not text or len(text.strip()) < 100 or "you might be a bot" in text.lower():
+            if current_job:
+                current_job.log(f"  Skipped (blocked or empty)")
+            continue
+        combined_text += f"\n--- From: {r.get('title', '')} ---\n"
+        combined_text += text[:4000] + "\n"
         time.sleep(0.5)
+        if len(combined_text) > 10000:
+            break
 
     if not combined_text.strip():
         if current_job:
-            current_job.log("Could not read any of the search result pages.")
+            current_job.log("Could not read any useful pages.")
         return json.dumps([])
 
     try:
@@ -119,47 +132,53 @@ def identify_leads(search_results_json: str) -> str:
                 {
                     "role": "user",
                     "content": (
-                        "Extract REAL companies from the following web pages. "
-                        "These pages are directories or listicles that mention multiple companies.\n\n"
-                        "For each company you find, provide:\n"
-                        '- "company_name": the company name\n'
-                        '- "url": the company\'s own website URL (NOT the directory page URL)\n\n'
+                        "Extract company names from the following web pages. "
+                        "These pages are directories, listicles, or articles that mention "
+                        "multiple companies.\n\n"
+                        "Return a JSON object with a single key \"companies\" containing "
+                        "an array of strings — just the company names, nothing else.\n\n"
                         "Rules:\n"
-                        "- Only include companies that have their own website URL mentioned\n"
-                        "- Skip the directory/aggregator site itself\n"
-                        "- Skip companies without a URL\n"
-                        "- Return a JSON array of objects\n\n"
-                        f"Page content:\n{combined_text[:6000]}"
+                        "- Only extract names of real, specific companies\n"
+                        "- Skip generic terms, categories, or the directory site itself\n"
+                        "- Include up to 15 company names\n\n"
+                        f"Page content:\n{combined_text[:8000]}"
                     ),
                 }
             ],
             format="json",
         )
         parsed = json.loads(response.message.content)
-        # Handle both {"results": [...]} and bare [...] formats
-        if isinstance(parsed, dict):
-            for key in ("results", "leads", "companies", "data"):
-                if key in parsed and isinstance(parsed[key], list):
-                    leads = parsed[key]
-                    break
-            else:
-                leads = []
-        elif isinstance(parsed, list):
-            leads = parsed
-        else:
-            leads = []
 
-        # Filter out entries missing required fields
-        leads = [l for l in leads if l.get("company_name") and l.get("url")]
+        # Extract the list of company names
+        if isinstance(parsed, dict):
+            names = []
+            for key in ("companies", "results", "names", "data"):
+                if key in parsed and isinstance(parsed[key], list):
+                    names = parsed[key]
+                    break
+            if not names:
+                # Maybe it's {"companies": [{"name": "..."}, ...]}
+                for key, val in parsed.items():
+                    if isinstance(val, list) and val:
+                        if isinstance(val[0], str):
+                            names = val
+                        elif isinstance(val[0], dict):
+                            names = [v.get("name", v.get("company_name", "")) for v in val]
+                        break
+        elif isinstance(parsed, list):
+            names = [n if isinstance(n, str) else n.get("name", "") for n in parsed]
+        else:
+            names = []
+
+        names = [n for n in names if n and isinstance(n, str)]
 
         if current_job:
-            if leads:
-                names = [l.get("company_name", "?") for l in leads]
-                current_job.log(f"Found {len(leads)} companies: {', '.join(names)}")
+            if names:
+                current_job.log(f"Found {len(names)} company names: {', '.join(names)}")
             else:
-                current_job.log("No companies extracted. Try a different search.")
+                current_job.log("No company names extracted.")
 
-        return json.dumps(leads)
+        return json.dumps(names)
     except Exception as e:
         print(f"[agent] Lead identification failed: {e}")
         if current_job:
@@ -314,21 +333,22 @@ You are a lead generation agent. Your job is to find REAL companies matching \
 the user's query and save them as leads.
 
 Follow this EXACT workflow:
-1. Use search_companies to find pages that list matching companies.
-2. Use identify_leads with the search results JSON. It will scrape those pages \
-and extract actual company names and website URLs from them.
-3. If identify_leads returns an empty list, run another search_companies with \
-different query terms. Repeat up to 3 searches.
-4. For each company returned by identify_leads, do these steps ONE AT A TIME:
-   a. Use scrape_contact_details with the company's website URL.
-   b. Use extract_company_info with the company name.
-   c. Use save_lead with ALL gathered information combined.
-5. Stop when you have saved {max_leads} leads or exhausted all options.
 
-IMPORTANT: Always call identify_leads after search_companies. Pass the exact \
-JSON string that search_companies returned. Do NOT skip this step.\
+STEP 1: Use search_companies to find pages listing matching companies.
+STEP 2: Use identify_leads with the search results JSON. It scrapes those \
+pages and returns a list of company NAMES (strings).
+STEP 3: For each company name from identify_leads, do these steps:
+   a. Use search_companies with the company name to find their actual website.
+   b. Pick the result that looks like the company's own website (not a directory).
+   c. Use scrape_contact_details with that URL.
+   d. Use extract_company_info with the company name.
+   e. Use save_lead with ALL gathered information combined.
+STEP 4: Stop when you have saved {max_leads} leads or processed all names.
 
-When done, respond with a brief summary of what you found.\
+IMPORTANT: Always call identify_leads after the initial search_companies. \
+Pass the exact JSON string that search_companies returned.
+
+When done, respond with a brief summary.\
 """
 
 
@@ -388,6 +408,9 @@ def run_agent(job: AgentJob) -> None:
 
     try:
         for iteration in range(30):  # safety limit
+            if job.cancelled:
+                break
+
             job.log(f"[step {iteration + 1}] Thinking...")
             response = ollama.chat(
                 model=MODEL,
@@ -421,6 +444,9 @@ def run_agent(job: AgentJob) -> None:
 
             # Execute each tool call
             for tc in tool_calls:
+                if job.cancelled:
+                    break
+
                 fn_name = tc["name"]
                 fn_args = tc["arguments"]
 
@@ -443,7 +469,8 @@ def run_agent(job: AgentJob) -> None:
             # Rate limiting between iterations
             time.sleep(1)
 
-        job.complete("Research complete. Check your leads list.")
+        if not job.cancelled:
+            job.complete("Research complete. Check your leads list.")
 
     except Exception as e:
         traceback.print_exc()
