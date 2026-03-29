@@ -3,3 +3,4 @@ uvicorn
 ollama
 beautifulsoup4
 requests
+playwright

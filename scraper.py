@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
+from playwright.sync_api import sync_playwright
 
 HEADERS = {
     "User-Agent": (
@@ -74,19 +75,80 @@ def search_duckduckgo(query: str, max_results: int = 10) -> list[dict]:
     return results
 
 
-def _fetch_page(url: str, timeout: int = 10) -> tuple[str, str]:
-    """Fetch a page, return (text_content, raw_html). Empty strings on failure."""
+# Patterns that indicate a page requires JavaScript to render
+JS_REQUIRED_PATTERNS = re.compile(
+    r"(enable\s+javascript|javascript\s+is\s+required|javascript\s+must\s+be\s+enabled"
+    r"|this\s+app\s+requires\s+javascript|you\s+need\s+to\s+enable\s+javascript"
+    r"|please\s+enable\s+javascript|noscript)",
+    re.IGNORECASE,
+)
+
+
+def _looks_js_blocked(text: str) -> bool:
+    """Check if the scraped text suggests the page needs JS to render."""
+    stripped = text.strip()
+    # Very little text + JS keywords = likely a JS shell
+    if len(stripped) < 150 and JS_REQUIRED_PATTERNS.search(stripped):
+        return True
+    # Explicit JS-required messages in any length of text
+    if len(stripped) < 50:
+        return True  # almost certainly a shell page
+    return False
+
+
+def _fetch_page_static(url: str, timeout: int = 10) -> tuple[str, str]:
+    """Fetch a page with requests (no JS). Returns (text, html)."""
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=timeout)
+        resp = requests.get(url, headers=HEADERS, timeout=timeout, verify=True)
         resp.raise_for_status()
-        # Limit to 100KB to avoid huge pages
         html = resp.text[:100_000]
         soup = BeautifulSoup(html, "html.parser")
         text = soup.get_text(separator="\n", strip=True)
         return text, html
+    except requests.exceptions.SSLError:
+        # Retry without SSL verification for sites with cert issues
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=timeout, verify=False)
+            resp.raise_for_status()
+            html = resp.text[:100_000]
+            soup = BeautifulSoup(html, "html.parser")
+            text = soup.get_text(separator="\n", strip=True)
+            return text, html
+        except requests.RequestException as e:
+            print(f"[scraper] Failed to fetch {url}: {e}")
+            return "", ""
     except requests.RequestException as e:
         print(f"[scraper] Failed to fetch {url}: {e}")
         return "", ""
+
+
+def _fetch_page_playwright(url: str, timeout: int = 15000) -> tuple[str, str]:
+    """Fetch a page with Playwright (headless Chromium). Handles JS-rendered sites."""
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.goto(url, timeout=timeout, wait_until="domcontentloaded")
+            # Give JS a moment to render
+            page.wait_for_timeout(2000)
+            html = page.content()[:100_000]
+            soup = BeautifulSoup(html, "html.parser")
+            text = soup.get_text(separator="\n", strip=True)
+            browser.close()
+            return text, html
+    except Exception as e:
+        print(f"[scraper] Playwright failed for {url}: {e}")
+        return "", ""
+
+
+def _fetch_page(url: str) -> tuple[str, str]:
+    """Fetch a page — tries static requests first, falls back to Playwright if JS-blocked."""
+    text, html = _fetch_page_static(url)
+    if text and not _looks_js_blocked(text):
+        return text, html
+    # Static fetch got a JS shell — retry with a real browser
+    print(f"[scraper] JS-blocked, retrying with Playwright: {url}")
+    return _fetch_page_playwright(url)
 
 
 def _extract_emails(text: str) -> str | None:
