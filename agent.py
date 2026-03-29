@@ -63,6 +63,110 @@ def search_companies(query: str) -> str:
     return json.dumps(results)
 
 
+def identify_leads(search_results_json: str) -> str:
+    """Scrape the top search results (which are often listicles/directories) and
+    extract the actual company names and website URLs listed on those pages.
+
+    Call this AFTER search_companies. It reads up to 3 of the search result pages
+    and uses an LLM call to pull out real companies mentioned on them.
+
+    Args:
+        search_results_json: The JSON string returned by search_companies.
+
+    Returns:
+        JSON list of companies found, each with company_name and url.
+        If none found, returns an empty list — try a different search query.
+
+    # OLLAMA EVALUATION CALL — scrapes listicle pages then uses a focused LLM call
+    # to extract company names and URLs from the page content.
+    """
+    if current_job:
+        current_job.log("Scanning search result pages for company listings...")
+
+    try:
+        results = json.loads(search_results_json)
+    except json.JSONDecodeError:
+        return json.dumps([])
+
+    if not results:
+        if current_job:
+            current_job.log("No search results to scan.")
+        return json.dumps([])
+
+    # Scrape the top 3 result pages to find companies listed on them
+    combined_text = ""
+    for r in results[:3]:
+        url = r.get("url", "")
+        if not url:
+            continue
+        if current_job:
+            current_job.log(f"Scanning: {url}")
+        text, html = scraper._fetch_page(url)
+        if text:
+            combined_text += f"\n--- Page: {r.get('title', '')} ({url}) ---\n"
+            combined_text += text[:3000] + "\n"
+        time.sleep(0.5)
+
+    if not combined_text.strip():
+        if current_job:
+            current_job.log("Could not read any of the search result pages.")
+        return json.dumps([])
+
+    try:
+        response = ollama.chat(
+            model=MODEL,
+            messages=[
+                {
+                    "role": "user",
+                    "content": (
+                        "Extract REAL companies from the following web pages. "
+                        "These pages are directories or listicles that mention multiple companies.\n\n"
+                        "For each company you find, provide:\n"
+                        '- "company_name": the company name\n'
+                        '- "url": the company\'s own website URL (NOT the directory page URL)\n\n'
+                        "Rules:\n"
+                        "- Only include companies that have their own website URL mentioned\n"
+                        "- Skip the directory/aggregator site itself\n"
+                        "- Skip companies without a URL\n"
+                        "- Return a JSON array of objects\n\n"
+                        f"Page content:\n{combined_text[:6000]}"
+                    ),
+                }
+            ],
+            format="json",
+        )
+        parsed = json.loads(response.message.content)
+        # Handle both {"results": [...]} and bare [...] formats
+        if isinstance(parsed, dict):
+            for key in ("results", "leads", "companies", "data"):
+                if key in parsed and isinstance(parsed[key], list):
+                    leads = parsed[key]
+                    break
+            else:
+                leads = []
+        elif isinstance(parsed, list):
+            leads = parsed
+        else:
+            leads = []
+
+        # Filter out entries missing required fields
+        leads = [l for l in leads if l.get("company_name") and l.get("url")]
+
+        if current_job:
+            if leads:
+                names = [l.get("company_name", "?") for l in leads]
+                current_job.log(f"Found {len(leads)} companies: {', '.join(names)}")
+            else:
+                current_job.log("No companies extracted. Try a different search.")
+
+        return json.dumps(leads)
+    except Exception as e:
+        print(f"[agent] Lead identification failed: {e}")
+        if current_job:
+            current_job.log(f"Failed to extract companies: {e}")
+        return json.dumps([])
+
+
 def scrape_contact_details(url: str) -> str:
     """Scrape contact details (email, phone, LinkedIn) from a company website.
 
@@ -201,7 +305,7 @@ def save_lead(
 # Agent loop
 # --------------------------------------------------------------------------- #
 
-TOOLS = [search_companies, scrape_contact_details, extract_company_info, save_lead]
+TOOLS = [search_companies, identify_leads, scrape_contact_details, extract_company_info, save_lead]
 
 TOOL_MAP = {fn.__name__: fn for fn in TOOLS}
 
@@ -209,22 +313,21 @@ SYSTEM_PROMPT = """\
 You are a lead generation agent. Your job is to find REAL companies matching \
 the user's query and save them as leads.
 
-IMPORTANT RULES:
-- Skip aggregator sites (crunchbase, tracxn, f6s, clutch, g2, yelp, etc.) — \
-only save actual company websites.
-- Each search result's URL should be a company's own domain (e.g. acme.com), \
-not a listing page.
-- You may need to run 2-3 different searches with varied queries to find enough results.
+Follow this EXACT workflow:
+1. Use search_companies to find pages that list matching companies.
+2. Use identify_leads with the search results JSON. It will scrape those pages \
+and extract actual company names and website URLs from them.
+3. If identify_leads returns an empty list, run another search_companies with \
+different query terms. Repeat up to 3 searches.
+4. For each company returned by identify_leads, do these steps ONE AT A TIME:
+   a. Use scrape_contact_details with the company's website URL.
+   b. Use extract_company_info with the company name.
+   c. Use save_lead with ALL gathered information combined.
+5. Stop when you have saved {max_leads} leads or exhausted all options.
 
-Follow this workflow for each company:
-1. Use search_companies to find matching companies.
-2. Look at the results. Skip any that are directories, lists, or aggregators.
-3. For each real company result, use scrape_contact_details to get their contact info.
-4. Then use extract_company_info with the company name to get a description and industry.
-5. Finally, use save_lead with ALL the gathered information combined.
+IMPORTANT: Always call identify_leads after search_companies. Pass the exact \
+JSON string that search_companies returned. Do NOT skip this step.\
 
-Work through companies ONE AT A TIME. After saving a lead, move on to the next.
-Stop when you have saved {max_leads} leads or have exhausted all search results.
 When done, respond with a brief summary of what you found.\
 """
 
