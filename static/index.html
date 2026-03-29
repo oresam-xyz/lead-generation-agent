@@ -1,0 +1,649 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Lead Agent CRM</title>
+    <style>
+        :root {
+            --bg: #f5f5f5;
+            --sidebar-bg: #1e293b;
+            --sidebar-text: #cbd5e1;
+            --sidebar-active: #3b82f6;
+            --card-bg: #ffffff;
+            --border: #e2e8f0;
+            --text: #1e293b;
+            --text-muted: #64748b;
+            --blue: #3b82f6;
+            --green: #22c55e;
+            --amber: #f59e0b;
+            --red: #ef4444;
+        }
+
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            display: flex;
+            min-height: 100vh;
+        }
+
+        /* Sidebar */
+        nav {
+            width: 200px;
+            background: var(--sidebar-bg);
+            padding: 20px 0;
+            flex-shrink: 0;
+            position: fixed;
+            top: 0;
+            left: 0;
+            bottom: 0;
+        }
+
+        nav h1 {
+            color: #fff;
+            font-size: 18px;
+            padding: 0 20px 20px;
+            border-bottom: 1px solid #334155;
+            margin-bottom: 10px;
+        }
+
+        nav a {
+            display: block;
+            padding: 10px 20px;
+            color: var(--sidebar-text);
+            text-decoration: none;
+            cursor: pointer;
+            transition: background 0.15s;
+        }
+
+        nav a:hover { background: #334155; }
+        nav a.active { background: var(--sidebar-active); color: #fff; }
+
+        /* Main content */
+        main {
+            margin-left: 200px;
+            flex: 1;
+            padding: 30px;
+            max-width: 1100px;
+        }
+
+        .view { display: none; }
+        .view.active { display: block; }
+
+        h2 { margin-bottom: 20px; font-size: 22px; }
+
+        /* Cards */
+        .card {
+            background: var(--card-bg);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 20px;
+            margin-bottom: 20px;
+        }
+
+        /* Stats row */
+        .stats {
+            display: flex;
+            gap: 16px;
+            margin-bottom: 20px;
+        }
+
+        .stat-card {
+            background: var(--card-bg);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 20px;
+            flex: 1;
+            text-align: center;
+        }
+
+        .stat-card .number { font-size: 32px; font-weight: 700; }
+        .stat-card .label { color: var(--text-muted); margin-top: 4px; font-size: 13px; }
+
+        /* Forms */
+        label {
+            display: block;
+            font-size: 13px;
+            font-weight: 600;
+            color: var(--text-muted);
+            margin-bottom: 4px;
+        }
+
+        input[type="text"], input[type="number"], textarea, select {
+            width: 100%;
+            padding: 8px 12px;
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            font-size: 14px;
+            font-family: inherit;
+            margin-bottom: 12px;
+        }
+
+        textarea { resize: vertical; min-height: 60px; }
+
+        button {
+            padding: 8px 18px;
+            border: none;
+            border-radius: 6px;
+            font-size: 14px;
+            cursor: pointer;
+            font-weight: 600;
+            transition: opacity 0.15s;
+        }
+
+        button:hover { opacity: 0.85; }
+        button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+        .btn-primary { background: var(--blue); color: #fff; }
+        .btn-danger { background: var(--red); color: #fff; }
+        .btn-secondary { background: var(--border); color: var(--text); }
+
+        /* Badges */
+        .badge {
+            display: inline-block;
+            padding: 2px 10px;
+            border-radius: 12px;
+            font-size: 12px;
+            font-weight: 600;
+            text-transform: uppercase;
+        }
+
+        .badge-new { background: #dbeafe; color: #1d4ed8; }
+        .badge-contacted { background: #fef3c7; color: #b45309; }
+        .badge-qualified { background: #dcfce7; color: #15803d; }
+        .badge-dead { background: #fee2e2; color: #b91c1c; }
+
+        /* Table */
+        table {
+            width: 100%;
+            border-collapse: collapse;
+        }
+
+        th {
+            text-align: left;
+            padding: 10px 12px;
+            font-size: 12px;
+            text-transform: uppercase;
+            color: var(--text-muted);
+            border-bottom: 2px solid var(--border);
+        }
+
+        td {
+            padding: 10px 12px;
+            border-bottom: 1px solid var(--border);
+            font-size: 14px;
+        }
+
+        tr.clickable { cursor: pointer; }
+        tr.clickable:hover { background: #f8fafc; }
+
+        /* Progress log */
+        .log-area {
+            background: #0f172a;
+            color: #a5f3fc;
+            font-family: 'Courier New', monospace;
+            font-size: 13px;
+            padding: 16px;
+            border-radius: 8px;
+            height: 350px;
+            overflow-y: auto;
+            white-space: pre-wrap;
+            margin-top: 16px;
+        }
+
+        .log-area .log-error { color: var(--red); }
+        .log-area .log-done { color: var(--green); font-weight: bold; }
+
+        /* Filter row */
+        .filter-row {
+            display: flex;
+            gap: 8px;
+            margin-bottom: 16px;
+            align-items: center;
+        }
+
+        .filter-row button {
+            padding: 5px 14px;
+            font-size: 13px;
+            background: var(--card-bg);
+            border: 1px solid var(--border);
+            color: var(--text);
+        }
+
+        .filter-row button.active {
+            background: var(--blue);
+            color: #fff;
+            border-color: var(--blue);
+        }
+
+        /* Detail grid */
+        .detail-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 0 20px;
+        }
+
+        .detail-grid .full-width {
+            grid-column: 1 / -1;
+        }
+
+        /* Notes */
+        .note {
+            padding: 10px 0;
+            border-bottom: 1px solid var(--border);
+        }
+
+        .note-date {
+            font-size: 12px;
+            color: var(--text-muted);
+            margin-bottom: 4px;
+        }
+
+        .note-content { font-size: 14px; }
+
+        /* Research form row */
+        .research-form {
+            display: flex;
+            gap: 12px;
+            align-items: flex-end;
+        }
+
+        .research-form .field { flex: 1; }
+        .research-form .field-small { width: 120px; }
+
+        /* Back link */
+        .back-link {
+            display: inline-block;
+            margin-bottom: 16px;
+            color: var(--blue);
+            cursor: pointer;
+            font-size: 14px;
+        }
+
+        .back-link:hover { text-decoration: underline; }
+    </style>
+</head>
+<body>
+
+<nav>
+    <h1>Lead Agent</h1>
+    <a data-view="research" class="active" onclick="showView('research')">Research</a>
+    <a data-view="leads" onclick="showView('leads')">Leads</a>
+</nav>
+
+<main>
+    <!-- ============ RESEARCH VIEW ============ -->
+    <div id="view-research" class="view active">
+        <h2>Research Companies</h2>
+        <div class="card">
+            <div class="research-form">
+                <div class="field">
+                    <label for="query">Target Description</label>
+                    <input type="text" id="query" placeholder="e.g. accounting firms in Edinburgh">
+                </div>
+                <div class="field-small">
+                    <label for="max-leads">Max Leads</label>
+                    <input type="number" id="max-leads" value="5" min="1" max="20">
+                </div>
+                <div>
+                    <button class="btn-primary" id="btn-research" onclick="startResearch()">
+                        Run Agent
+                    </button>
+                </div>
+            </div>
+        </div>
+        <div class="log-area" id="log-area">Waiting for research to start...\n</div>
+    </div>
+
+    <!-- ============ LEADS LIST VIEW ============ -->
+    <div id="view-leads" class="view">
+        <h2>Leads</h2>
+        <div class="filter-row">
+            <button class="active" onclick="filterLeads(null, this)">All</button>
+            <button onclick="filterLeads('new', this)">New</button>
+            <button onclick="filterLeads('contacted', this)">Contacted</button>
+            <button onclick="filterLeads('qualified', this)">Qualified</button>
+            <button onclick="filterLeads('dead', this)">Dead</button>
+        </div>
+        <div class="card">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Company</th>
+                        <th>Industry</th>
+                        <th>Email</th>
+                        <th>Phone</th>
+                        <th>Status</th>
+                        <th>Found</th>
+                    </tr>
+                </thead>
+                <tbody id="leads-table"></tbody>
+            </table>
+            <p id="leads-empty" style="display:none; padding:20px; text-align:center; color:var(--text-muted);">
+                No leads yet. Run a research query to get started.
+            </p>
+        </div>
+    </div>
+
+    <!-- ============ LEAD DETAIL VIEW ============ -->
+    <div id="view-detail" class="view">
+        <span class="back-link" onclick="showView('leads')">&larr; Back to Leads</span>
+        <h2 id="detail-title">Lead Detail</h2>
+        <div class="card">
+            <div class="detail-grid">
+                <div>
+                    <label>Company Name</label>
+                    <input type="text" id="d-company_name">
+                </div>
+                <div>
+                    <label>Status</label>
+                    <select id="d-status">
+                        <option value="new">New</option>
+                        <option value="contacted">Contacted</option>
+                        <option value="qualified">Qualified</option>
+                        <option value="dead">Dead</option>
+                    </select>
+                </div>
+                <div>
+                    <label>Website</label>
+                    <input type="text" id="d-website">
+                </div>
+                <div>
+                    <label>Industry</label>
+                    <input type="text" id="d-industry">
+                </div>
+                <div>
+                    <label>Email</label>
+                    <input type="text" id="d-email">
+                </div>
+                <div>
+                    <label>Phone</label>
+                    <input type="text" id="d-phone">
+                </div>
+                <div>
+                    <label>LinkedIn</label>
+                    <input type="text" id="d-linkedin_url">
+                </div>
+                <div>
+                    <label>Address</label>
+                    <input type="text" id="d-address">
+                </div>
+                <div class="full-width">
+                    <label>Description</label>
+                    <textarea id="d-description" rows="3"></textarea>
+                </div>
+            </div>
+            <div style="display:flex; gap:10px; margin-top:10px;">
+                <button class="btn-primary" onclick="saveDetail()">Save Changes</button>
+                <button class="btn-danger" onclick="deleteDetail()">Delete Lead</button>
+            </div>
+        </div>
+
+        <div class="card">
+            <h3 style="margin-bottom:12px;">Notes</h3>
+            <div id="notes-list"></div>
+            <div style="margin-top:16px;">
+                <label>Add a note</label>
+                <textarea id="new-note" placeholder="Type a note..."></textarea>
+                <button class="btn-secondary" onclick="addNote()" style="margin-top:6px;">Add Note</button>
+            </div>
+        </div>
+    </div>
+</main>
+
+<script>
+    // ------------------------------------------------------------------ //
+    // State
+    // ------------------------------------------------------------------ //
+    let currentLeadId = null;
+    let eventSource = null;
+
+    // ------------------------------------------------------------------ //
+    // View switching
+    // ------------------------------------------------------------------ //
+    function showView(name) {
+        document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+        document.querySelectorAll('nav a').forEach(a => a.classList.remove('active'));
+
+        const viewId = name === 'detail' ? 'view-detail' : `view-${name}`;
+        document.getElementById(viewId).classList.add('active');
+
+        const navLink = document.querySelector(`nav a[data-view="${name}"]`);
+        if (navLink) navLink.classList.add('active');
+
+        if (name === 'leads') loadLeads();
+    }
+
+    // ------------------------------------------------------------------ //
+    // Research
+    // ------------------------------------------------------------------ //
+    function startResearch() {
+        const query = document.getElementById('query').value.trim();
+        const maxLeads = parseInt(document.getElementById('max-leads').value) || 5;
+        if (!query) return;
+
+        const btn = document.getElementById('btn-research');
+        btn.disabled = true;
+        btn.textContent = 'Running...';
+
+        const logArea = document.getElementById('log-area');
+        logArea.textContent = '';
+
+        fetch('/api/research', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({query, max_leads: maxLeads})
+        })
+        .then(r => {
+            if (r.status === 409) {
+                appendLog('Research already in progress. Please wait.', 'log-error');
+                btn.disabled = false;
+                btn.textContent = 'Run Agent';
+                return;
+            }
+            if (!r.ok) throw new Error('Failed to start research');
+            connectSSE();
+        })
+        .catch(err => {
+            appendLog('Error: ' + err.message, 'log-error');
+            btn.disabled = false;
+            btn.textContent = 'Run Agent';
+        });
+    }
+
+    function connectSSE() {
+        if (eventSource) eventSource.close();
+        eventSource = new EventSource('/api/progress');
+
+        eventSource.onmessage = function(e) {
+            const msg = JSON.parse(e.data);
+
+            if (msg.type === 'heartbeat' || msg.type === 'waiting') return;
+
+            if (msg.type === 'log') {
+                appendLog(msg.message);
+            } else if (msg.type === 'done') {
+                appendLog(msg.message, 'log-done');
+                finishResearch();
+            } else if (msg.type === 'error') {
+                appendLog('ERROR: ' + msg.message, 'log-error');
+                finishResearch();
+            }
+        };
+
+        eventSource.onerror = function() {
+            // Connection lost — might just be the stream ending
+            setTimeout(() => {
+                if (eventSource) eventSource.close();
+                eventSource = null;
+            }, 2000);
+        };
+    }
+
+    function finishResearch() {
+        if (eventSource) eventSource.close();
+        eventSource = null;
+        const btn = document.getElementById('btn-research');
+        btn.disabled = false;
+        btn.textContent = 'Run Agent';
+    }
+
+    function appendLog(text, className) {
+        const logArea = document.getElementById('log-area');
+        const line = document.createElement('div');
+        line.textContent = '> ' + text;
+        if (className) line.className = className;
+        logArea.appendChild(line);
+        logArea.scrollTop = logArea.scrollHeight;
+    }
+
+    // ------------------------------------------------------------------ //
+    // Leads list
+    // ------------------------------------------------------------------ //
+    let currentFilter = null;
+
+    function filterLeads(status, btn) {
+        currentFilter = status;
+        document.querySelectorAll('.filter-row button').forEach(b => b.classList.remove('active'));
+        if (btn) btn.classList.add('active');
+        loadLeads();
+    }
+
+    function loadLeads() {
+        const url = currentFilter ? `/api/leads?status=${currentFilter}` : '/api/leads';
+        fetch(url)
+            .then(r => r.json())
+            .then(leads => {
+                const tbody = document.getElementById('leads-table');
+                const empty = document.getElementById('leads-empty');
+
+                if (leads.length === 0) {
+                    tbody.innerHTML = '';
+                    empty.style.display = 'block';
+                    return;
+                }
+
+                empty.style.display = 'none';
+                tbody.innerHTML = leads.map(lead => `
+                    <tr class="clickable" onclick="openLead(${lead.id})">
+                        <td><strong>${esc(lead.company_name || '—')}</strong></td>
+                        <td>${esc(lead.industry || '—')}</td>
+                        <td>${esc(lead.email || '—')}</td>
+                        <td>${esc(lead.phone || '—')}</td>
+                        <td><span class="badge badge-${lead.status}">${lead.status}</span></td>
+                        <td>${formatDate(lead.created_at)}</td>
+                    </tr>
+                `).join('');
+            });
+    }
+
+    // ------------------------------------------------------------------ //
+    // Lead detail
+    // ------------------------------------------------------------------ //
+    function openLead(id) {
+        currentLeadId = id;
+        fetch(`/api/leads/${id}`)
+            .then(r => {
+                if (!r.ok) throw new Error('Lead not found');
+                return r.json();
+            })
+            .then(lead => {
+                document.getElementById('detail-title').textContent = lead.company_name || 'Lead Detail';
+
+                const fields = ['company_name','website','industry','email','phone','linkedin_url','address','description'];
+                fields.forEach(f => {
+                    document.getElementById('d-' + f).value = lead[f] || '';
+                });
+                document.getElementById('d-status').value = lead.status || 'new';
+
+                renderNotes(lead.notes || []);
+                showView('detail');
+            })
+            .catch(err => alert(err.message));
+    }
+
+    function saveDetail() {
+        const fields = ['company_name','website','industry','email','phone','linkedin_url','address','description','status'];
+        const data = {};
+        fields.forEach(f => {
+            data[f] = document.getElementById('d-' + f).value;
+        });
+
+        fetch(`/api/leads/${currentLeadId}`, {
+            method: 'PUT',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(data)
+        })
+        .then(r => {
+            if (!r.ok) throw new Error('Update failed');
+            document.getElementById('detail-title').textContent = data.company_name || 'Lead Detail';
+        })
+        .catch(err => alert(err.message));
+    }
+
+    function deleteDetail() {
+        if (!confirm('Delete this lead and all its notes?')) return;
+        fetch(`/api/leads/${currentLeadId}`, {method: 'DELETE'})
+            .then(r => {
+                if (!r.ok) throw new Error('Delete failed');
+                showView('leads');
+            })
+            .catch(err => alert(err.message));
+    }
+
+    // ------------------------------------------------------------------ //
+    // Notes
+    // ------------------------------------------------------------------ //
+    function renderNotes(notes) {
+        const list = document.getElementById('notes-list');
+        if (notes.length === 0) {
+            list.innerHTML = '<p style="color:var(--text-muted); font-size:14px;">No notes yet.</p>';
+            return;
+        }
+        list.innerHTML = notes.map(n => `
+            <div class="note">
+                <div class="note-date">${formatDate(n.created_at)}</div>
+                <div class="note-content">${esc(n.content)}</div>
+            </div>
+        `).join('');
+    }
+
+    function addNote() {
+        const textarea = document.getElementById('new-note');
+        const content = textarea.value.trim();
+        if (!content) return;
+
+        fetch(`/api/leads/${currentLeadId}/notes`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({content})
+        })
+        .then(r => {
+            if (!r.ok) throw new Error('Failed to add note');
+            textarea.value = '';
+            openLead(currentLeadId);  // refresh detail view
+        })
+        .catch(err => alert(err.message));
+    }
+
+    // ------------------------------------------------------------------ //
+    // Helpers
+    // ------------------------------------------------------------------ //
+    function esc(str) {
+        const d = document.createElement('div');
+        d.textContent = str;
+        return d.innerHTML;
+    }
+
+    function formatDate(dateStr) {
+        if (!dateStr) return '—';
+        const d = new Date(dateStr);
+        return d.toLocaleDateString('en-GB', {day: 'numeric', month: 'short', year: 'numeric'});
+    }
+</script>
+
+</body>
+</html>
